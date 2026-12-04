@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdir } from 'node:fs/promises'
 import { chromium } from 'playwright-core'
 import { today } from '../src/utils/date.js'
+import viteConfig from '../vite.config.js'
 const browser = await chromium.launch({
   ...(process.env.UYIR_BROWSER_PATH ? {executablePath:process.env.UYIR_BROWSER_PATH} : {channel:'msedge'}),
   headless:true,
@@ -9,14 +10,18 @@ const browser = await chromium.launch({
 })
 const page = await browser.newPage({viewport:{width:1440,height:950},reducedMotion:'reduce'})
 const errors = []
+const images = new Set()
 page.on('pageerror',error=>errors.push(error.message))
 page.on('console',message=>{if(message.type()==='error') errors.push(message.text()+' '+message.location().url)})
-page.on('response',response=>{if(response.status()>=400) errors.push(response.status()+' '+response.url())})
-const url = process.env.UYIR_TEST_URL || 'http://127.0.0.1:5173'
+page.on('response',response=>{
+  if(response.status()>=400) errors.push(response.status()+' '+response.url())
+  else if (new URL(response.url()).pathname.endsWith('.png')) images.add(response.url())
+})
+const url = new URL(process.env.UYIR_TEST_URL || viteConfig.base, 'http://127.0.0.1:5173')
 const button = name => page.getByRole('button',{name,exact:true})
 const link = name => page.getByRole('link',{name,exact:true})
 const heading = name => page.getByRole('heading',{name,exact:true}).first()
-const go = async (path,title) => {await page.goto(url+path);await heading(title).waitFor()}
+const go = async (path,title) => {await page.goto(new URL('#'+path,url).href);await heading(title).waitFor()}
 const login = async role => {
   await go('/login','Welcome back.')
   await page.getByLabel('Account role').selectOption(role)
@@ -32,6 +37,32 @@ const checkWidth = async width => {
 }
 try {
   const routes = [['/','A single drop. A second chance.'],['/donors','Find blood donors.'],['/requests','Explore blood requests.'],['/requests/new','Create a blood request.'],['/about','A community built to give.'],['/contact','Get in touch.'],['/login','Welcome back.'],['/register','Join the demo.'],['/missing','This page took a detour.']]
+  await page.goto(url.href)
+  await heading(routes[0][1]).waitFor()
+  for (const [path,title] of routes.slice(1)) {
+    await go(path,title)
+    await page.reload()
+    await heading(title).waitFor()
+    await checkWidth(1440)
+  }
+  const nav = page.getByRole('navigation',{name:'Main navigation',exact:true})
+  for (const [label,path,title] of [
+    ['Home',...routes[0]], ['Find Donors',...routes[1]], ['Blood Requests',...routes[2]],
+    ['About',...routes[4]], ['Contact',...routes[5]]
+  ]) {
+    await nav.getByRole('link',{name:label,exact:true}).click()
+    await page.waitForURL(new URL('#'+path,url).href)
+    await heading(title).waitFor()
+  }
+  await go('/dashboard','Welcome back.')
+  await page.waitForURL('**/#/login')
+  await go('/donors?group=A%2B&district=Colombo','Find blood donors.')
+  await page.reload()
+  await page.getByText('1 donor found',{exact:true}).waitFor()
+  await page.getByRole('link',{name:'Skip to content'}).focus()
+  await page.keyboard.press('Enter')
+  assert.equal(await page.locator(':focus').getAttribute('id'),'main')
+  assert.equal(new URL(page.url()).hash,'#/donors?group=A%2B&district=Colombo')
   for (const width of process.argv.includes('--workflows') ? [] : [360,390,768,1024,1440,1920]) {
     await page.setViewportSize({width,height:950})
     for (const [path,title] of routes) {await go(path,title);await checkWidth(width)}
@@ -51,6 +82,8 @@ try {
   }
   await page.setViewportSize({width:1440,height:950})
   await go('/','A single drop. A second chance.')
+  await page.reload()
+  await heading('A single drop. A second chance.').waitFor()
   await page.keyboard.press('Tab')
   assert.equal(await page.locator(':focus').textContent(),'Skip to content')
   await page.locator('summary').first().click()
@@ -71,6 +104,7 @@ try {
   await button('Send demo request').click()
   await page.getByLabel('Search',{exact:true}).fill('No results')
   await heading('No donors found').waitFor()
+  await checkWidth(1440)
   await button('Clear filters').click()
   await button('Next page').click()
   await page.waitForURL('**/donors?page=2')
@@ -78,6 +112,7 @@ try {
   await go('/requests','Explore blood requests.')
   await page.getByLabel('Status',{exact:true}).selectOption('Cancelled')
   await heading('No requests found').waitFor()
+  await checkWidth(1440)
   await button('Clear filters').click()
   await button('View details').first().click()
   await page.getByRole('dialog',{name:'Lotus Grove Hospital'}).waitFor()
@@ -157,6 +192,20 @@ try {
   console.log('Workflows passed: directory search, filters, pagination, dialogs, contact consent, dashboard actions, both demo login paths, registration, request persistence, contact form, reset, and browser errors.')
   await page.emulateMedia({reducedMotion:'no-preference'})
   await go('/','A single drop. A second chance.')
+  await checkWidth(1440)
+  assert.equal(await page.locator('.hero-drop').evaluate(element=>getComputedStyle(element).animationName),'float')
+  assert.equal(await page.locator('.pulse path').evaluate(element=>getComputedStyle(element).animationName),'pulse')
+  await page.locator('.hero-art').hover({position:{x:100,y:100}})
+  assert.notEqual(await page.locator('.hero-art').evaluate(element=>element.style.getPropertyValue('--px')),'')
+  const fonts = await page.evaluate(async ()=>{
+    await document.fonts.ready
+    return [...document.fonts].filter(font=>font.status==='loaded').map(font=>font.family)
+  })
+  assert.ok(fonts.includes('Inter') && fonts.includes('Manrope'))
+  assert.equal(images.size,12)
+  for (const image of images) assert.ok(new URL(image).pathname.startsWith(url.pathname),image)
+  assert.deepEqual(errors,[])
+  console.log('Pages checks passed: direct URLs, refresh, skip link, all 12 PNGs, both fonts, heartbeat, floating drop and pointer parallax.')
   await page.locator('.hero-copy').evaluate(element=>Promise.all(element.getAnimations().map(animation=>animation.finished)))
   await mkdir('.qa',{recursive:true})
   await page.screenshot({path:'.qa/home-1440.png'})
